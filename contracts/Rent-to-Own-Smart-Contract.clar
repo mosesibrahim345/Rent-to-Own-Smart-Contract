@@ -9,6 +9,10 @@
 (define-constant ERR_ALREADY_OWNER (err u107))
 (define-constant ERR_NOT_TENANT (err u108))
 
+(define-constant ERR_ESCROW_NOT_FOUND (err u200))
+(define-constant ERR_ESCROW_ALREADY_EXISTS (err u201))
+(define-constant ERR_ESCROW_INSUFFICIENT_FUNDS (err u202))
+(define-constant ERR_ESCROW_NOT_OVERDUE (err u203))
 (define-map properties
   { property-id: uint }
   {
@@ -262,4 +266,102 @@
     total-properties: (- (var-get next-property-id) u1),
     total-payments: (- (var-get next-payment-id) u1)
   })
+)
+
+
+(define-map rent-escrow
+  { property-id: uint, tenant: principal }
+  {
+    escrowed-amount: uint,
+    deposit-block: uint,
+    penalty-rate: uint,
+    is-active: bool
+  }
+)
+
+(define-public (deposit-rent-escrow (property-id uint) (penalty-rate uint))
+  (let (
+    (property (unwrap! (map-get? properties { property-id: property-id }) ERR_PROPERTY_NOT_FOUND))
+    (monthly-rent (get monthly-rent property))
+    (current-block stacks-block-height)
+  )
+    (asserts! (get is-active property) ERR_PROPERTY_NOT_ACTIVE)
+    (asserts! (is-eq (some tx-sender) (get tenant property)) ERR_NOT_TENANT)
+    (asserts! (> penalty-rate u0) ERR_INVALID_AMOUNT)
+    (asserts! (is-none (map-get? rent-escrow { property-id: property-id, tenant: tx-sender })) ERR_ESCROW_ALREADY_EXISTS)
+    
+    (try! (stx-transfer? monthly-rent tx-sender (as-contract tx-sender)))
+    
+    (map-set rent-escrow
+      { property-id: property-id, tenant: tx-sender }
+      {
+        escrowed-amount: monthly-rent,
+        deposit-block: current-block,
+        penalty-rate: penalty-rate,
+        is-active: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (release-escrow-rent (property-id uint) (tenant principal))
+  (let (
+    (property (unwrap! (map-get? properties { property-id: property-id }) ERR_PROPERTY_NOT_FOUND))
+    (escrow (unwrap! (map-get? rent-escrow { property-id: property-id, tenant: tenant }) ERR_ESCROW_NOT_FOUND))
+    (current-block stacks-block-height)
+    (blocks-late (- current-block (+ (get deposit-block escrow) (get payment-due-interval property))))
+    (penalty-amount (if (> blocks-late u0) (/ (* (get escrowed-amount escrow) (get penalty-rate escrow) blocks-late) u10000) u0))
+    (final-amount (- (get escrowed-amount escrow) penalty-amount))
+  )
+    (asserts! (is-eq tx-sender (get landlord property)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active escrow) ERR_ESCROW_NOT_FOUND)
+    (asserts! (>= current-block (+ (get deposit-block escrow) (get payment-due-interval property))) ERR_ESCROW_NOT_OVERDUE)
+    
+    (try! (as-contract (stx-transfer? final-amount tx-sender (get landlord property))))
+    
+    (if (> penalty-amount u0)
+      (begin
+        (try! (as-contract (stx-transfer? penalty-amount tx-sender tenant)))
+        true
+      )
+      true
+    ) 
+    
+    (map-set rent-escrow
+      { property-id: property-id, tenant: tenant }
+      (merge escrow { is-active: false })
+    )
+    
+    (let ((ownership-contribution (/ (* final-amount (get ownership-percentage property)) u100)))
+      (map-set properties
+        { property-id: property-id }
+        (merge property {
+          total-paid: (+ (get total-paid property) ownership-contribution),
+          last-payment-block: current-block
+        })
+      )
+    )
+    (ok { amount-released: final-amount, penalty-deducted: penalty-amount })
+  )
+)
+
+(define-read-only (get-escrow-details (property-id uint) (tenant principal))
+  (map-get? rent-escrow { property-id: property-id, tenant: tenant })
+)
+
+(define-read-only (calculate-escrow-penalty (property-id uint) (tenant principal))
+  (let (
+    (property (unwrap! (map-get? properties { property-id: property-id }) ERR_PROPERTY_NOT_FOUND))
+    (escrow (unwrap! (map-get? rent-escrow { property-id: property-id, tenant: tenant }) ERR_ESCROW_NOT_FOUND))
+    (current-block stacks-block-height)
+    (blocks-late (- current-block (+ (get deposit-block escrow) (get payment-due-interval property))))
+    (penalty-amount (if (> blocks-late u0) (/ (* (get escrowed-amount escrow) (get penalty-rate escrow) blocks-late) u10000) u0))
+  )
+    (ok {
+      blocks-late: blocks-late,
+      penalty-amount: penalty-amount,
+      remaining-amount: (- (get escrowed-amount escrow) penalty-amount)
+    })
+  )
 )
