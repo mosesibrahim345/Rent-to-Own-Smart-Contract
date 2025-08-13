@@ -13,6 +13,12 @@
 (define-constant ERR_ESCROW_ALREADY_EXISTS (err u201))
 (define-constant ERR_ESCROW_INSUFFICIENT_FUNDS (err u202))
 (define-constant ERR_ESCROW_NOT_OVERDUE (err u203))
+
+(define-constant ERR_MAINTENANCE_FUND_NOT_FOUND (err u300))
+(define-constant ERR_PROPOSAL_NOT_FOUND (err u301))
+(define-constant ERR_PROPOSAL_ALREADY_APPROVED (err u302))
+(define-constant ERR_INSUFFICIENT_MAINTENANCE_FUNDS (err u303))
+
 (define-map properties
   { property-id: uint }
   {
@@ -364,4 +370,120 @@
       remaining-amount: (- (get escrowed-amount escrow) penalty-amount)
     })
   )
+)
+
+
+(define-map maintenance-funds
+  { property-id: uint }
+  { total-fund: uint, tenant-contributions: uint }
+)
+
+(define-map maintenance-proposals
+  { property-id: uint, proposal-id: uint }
+  { amount: uint, description: (string-ascii 100), proposed-block: uint, tenant-approved: bool, is-executed: bool }
+)
+
+(define-data-var next-proposal-id uint u1)
+
+(define-public (contribute-to-maintenance (property-id uint) (amount uint))
+  (let (
+    (property (unwrap! (map-get? properties { property-id: property-id }) ERR_PROPERTY_NOT_FOUND))
+    (current-fund (default-to { total-fund: u0, tenant-contributions: u0 } 
+                   (map-get? maintenance-funds { property-id: property-id })))
+  )
+    (asserts! (get is-active property) ERR_PROPERTY_NOT_ACTIVE)
+    (asserts! (is-eq (some tx-sender) (get tenant property)) ERR_NOT_TENANT)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set maintenance-funds
+      { property-id: property-id }
+      { 
+        total-fund: (+ (get total-fund current-fund) amount),
+        tenant-contributions: (+ (get tenant-contributions current-fund) amount)
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (propose-maintenance (property-id uint) (amount uint) (description (string-ascii 100)))
+  (let (
+    (property (unwrap! (map-get? properties { property-id: property-id }) ERR_PROPERTY_NOT_FOUND))
+    (proposal-id (var-get next-proposal-id))
+    (fund (default-to { total-fund: u0, tenant-contributions: u0 } 
+           (map-get? maintenance-funds { property-id: property-id })))
+  )
+    (asserts! (is-eq tx-sender (get landlord property)) ERR_UNAUTHORIZED)
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= (get total-fund fund) amount) ERR_INSUFFICIENT_MAINTENANCE_FUNDS)
+    
+    (map-set maintenance-proposals
+      { property-id: property-id, proposal-id: proposal-id }
+      { 
+        amount: amount, 
+        description: description, 
+        proposed-block: stacks-block-height, 
+        tenant-approved: false, 
+        is-executed: false 
+      }
+    )
+    (var-set next-proposal-id (+ proposal-id u1))
+    (ok proposal-id)
+  )
+)
+
+(define-public (approve-maintenance (property-id uint) (proposal-id uint))
+  (let (
+    (property (unwrap! (map-get? properties { property-id: property-id }) ERR_PROPERTY_NOT_FOUND))
+    (proposal (unwrap! (map-get? maintenance-proposals { property-id: property-id, proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+  )
+    (asserts! (is-eq (some tx-sender) (get tenant property)) ERR_NOT_TENANT)
+    (asserts! (not (get tenant-approved proposal)) ERR_PROPOSAL_ALREADY_APPROVED)
+    (asserts! (not (get is-executed proposal)) ERR_PROPOSAL_ALREADY_APPROVED)
+    
+    (map-set maintenance-proposals
+      { property-id: property-id, proposal-id: proposal-id }
+      (merge proposal { tenant-approved: true })
+    )
+    (ok true)
+  )
+)
+
+(define-public (execute-maintenance (property-id uint) (proposal-id uint))
+  (let (
+    (property (unwrap! (map-get? properties { property-id: property-id }) ERR_PROPERTY_NOT_FOUND))
+    (proposal (unwrap! (map-get? maintenance-proposals { property-id: property-id, proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+    (fund (unwrap! (map-get? maintenance-funds { property-id: property-id }) ERR_MAINTENANCE_FUND_NOT_FOUND))
+    (auto-approve-blocks u1440)
+  )
+    (asserts! (is-eq tx-sender (get landlord property)) ERR_UNAUTHORIZED)
+    (asserts! (not (get is-executed proposal)) ERR_PROPOSAL_ALREADY_APPROVED)
+    (asserts! (>= (get total-fund fund) (get amount proposal)) ERR_INSUFFICIENT_MAINTENANCE_FUNDS)
+    (asserts! (or (get tenant-approved proposal) 
+                  (>= stacks-block-height (+ (get proposed-block proposal) auto-approve-blocks))) 
+              ERR_UNAUTHORIZED)
+    
+    (try! (as-contract (stx-transfer? (get amount proposal) tx-sender (get landlord property))))
+    
+    (map-set maintenance-proposals
+      { property-id: property-id, proposal-id: proposal-id }
+      (merge proposal { is-executed: true })
+    )
+    
+    (map-set maintenance-funds
+      { property-id: property-id }
+      (merge fund { total-fund: (- (get total-fund fund) (get amount proposal)) })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-maintenance-fund (property-id uint))
+  (map-get? maintenance-funds { property-id: property-id })
+)
+
+(define-read-only (get-maintenance-proposal (property-id uint) (proposal-id uint))
+  (map-get? maintenance-proposals { property-id: property-id, proposal-id: proposal-id })
 )
