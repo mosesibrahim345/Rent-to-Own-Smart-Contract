@@ -9,6 +9,11 @@ requirements = []
 path = 'contracts/Rent-to-Own-Smart-Contract.clar'
 clarity_version = 3
 epoch = 3.1
+
+[contracts.property-valuation-oracle]
+path = 'contracts/property-valuation-oracle.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
